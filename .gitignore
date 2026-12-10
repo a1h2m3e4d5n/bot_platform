@@ -1,0 +1,40 @@
+# Secrets and environment files
+.env
+.env.*
+!.env.example
+!backend/.env.example
+backend/.env
+frontend/.env
+*.pem
+*.key
+*api*telegram*.txt
+*api*gemini*.txt
+*رمز api*.txt
+
+# Databases and user data
+*.sqlite3
+*.db
+uploads/
+backend/uploads/
+staticfiles/
+backend/staticfiles/
+backups/
+*.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
