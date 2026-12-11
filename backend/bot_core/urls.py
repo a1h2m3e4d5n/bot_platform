@@ -15,6 +15,7 @@ urlpatterns = [
     path("tenants/<uuid:tenant_id>/telegram/register-webhook", views.register_telegram_webhook),
     path("tenants/<uuid:tenant_id>/test-chat", views.test_tenant_chat),
     path("tenants/<uuid:tenant_id>/conversations", views.list_tenant_conversations),
+    path("tenants/<uuid:tenant_id>/ai-usage", views.tenant_ai_usage),
     path("tenants/<uuid:tenant_id>/actions", views.list_tenant_actions),
     path("tenants/<uuid:tenant_id>/knowledge/", views.knowledge_list),
     path("tenants/<uuid:tenant_id>/knowledge/upload-pdf", views.knowledge_upload_pdf),

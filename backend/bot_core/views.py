@@ -23,7 +23,7 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework.authtoken.models import Token
 
 from bot_core.models import (
-    Tenant, Organization, Membership, KnowledgeSource, Conversation, BotActionRecord, PlatformWhatsAppSettings
+    Tenant, Organization, Membership, KnowledgeSource, Conversation, BotActionRecord, PlatformWhatsAppSettings, AIUsage
 )
 from bot_core.security import encrypt_secret, decrypt_secret, mask_secret, validate_public_http_url
 from bot_core.services.knowledge_service import process_knowledge_source
@@ -636,6 +636,35 @@ def test_tenant_chat(request, tenant_id):
         user_message=message, user_name=request.user.email or request.user.username
     )
     return Response(res)
+
+
+@api_view(["GET"])
+@permission_classes([IsAuthenticated])
+def tenant_ai_usage(request, tenant_id):
+    tenant = accessible_tenant(request, tenant_id)
+    if not tenant:
+        return Response({"detail": "البوت غير موجود"}, status=status.HTTP_404_NOT_FOUND)
+
+    from django.db.models import Sum, Count
+    totals = AIUsage.objects.filter(tenant=tenant).aggregate(
+        requests=Count("id"),
+        prompt_tokens=Sum("prompt_tokens"),
+        completion_tokens=Sum("completion_tokens"),
+        total_tokens=Sum("total_tokens"),
+    )
+    rows = AIUsage.objects.filter(tenant=tenant).values("model").annotate(
+        requests=Count("id"),
+        total_tokens=Sum("total_tokens"),
+    ).order_by("-total_tokens")
+    return Response({
+        "requests": totals["requests"] or 0,
+        "prompt_tokens": totals["prompt_tokens"] or 0,
+        "completion_tokens": totals["completion_tokens"] or 0,
+        "total_tokens": totals["total_tokens"] or 0,
+        "by_model": list(rows),
+        "cost": None,
+        "cost_note": "لا يتم تقدير التكلفة مالياً لأن الأسعار تختلف حسب النموذج والمنطقة وتتغير بمرور الوقت.",
+    })
 
 
 @api_view(["GET"])

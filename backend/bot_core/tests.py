@@ -9,7 +9,7 @@ import hmac
 import json
 from rest_framework.test import APIClient
 
-from bot_core.models import Organization, Membership, Tenant, PlatformWhatsAppSettings
+from bot_core.models import Organization, Membership, Tenant, PlatformWhatsAppSettings, KnowledgeSource, KnowledgeChunk, AIUsage
 from bot_core.security import validate_public_http_url, encrypt_secret
 
 
@@ -320,3 +320,59 @@ class PlatformWhatsAppAccessTests(TestCase):
         self.organization.refresh_from_db()
         self.assertTrue(self.organization.platform_whatsapp_exempt)
         self.assertEqual(self.organization.platform_whatsapp_bot_limit, 0)
+
+
+class AIEnginePhase3Tests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username="ai-owner", email="ai-owner@example.test",
+            password="Test-Only-Password-123!",
+        )
+        self.organization = Organization.objects.create(name="AI Organization")
+        Membership.objects.create(
+            organization=self.organization, user=self.user, role=Membership.ROLE_OWNER
+        )
+        self.tenant = Tenant.objects.create(organization=self.organization, name="AI Bot")
+        self.source = KnowledgeSource.objects.create(
+            tenant=self.tenant, source_type="text", title="سياسة المتجر", status="ready"
+        )
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def test_knowledge_search_does_not_return_unrelated_chunks(self):
+        from bot_core.services.knowledge_service import search_tenant_knowledge
+        KnowledgeChunk.objects.create(
+            tenant=self.tenant, source=self.source,
+            content="سياسة الاستبدال خلال سبعة أيام",
+            embedding=None,
+        )
+        KnowledgeChunk.objects.create(
+            tenant=self.tenant, source=self.source,
+            content="طريقة صيانة محرك السيارة",
+            embedding=None,
+        )
+        results = search_tenant_knowledge(
+            self.tenant.id, query_embedding=None,
+            query_text="ما هي سياسة الاستبدال؟", top_k=4
+        )
+        self.assertEqual(len(results), 1)
+        self.assertIn("الاستبدال", results[0].content)
+
+    def test_ai_usage_endpoint_is_scoped_to_tenant(self):
+        AIUsage.objects.create(
+            organization=self.organization, tenant=self.tenant,
+            operation=AIUsage.OP_CHAT, model="gemini-2.5-flash",
+            prompt_tokens=100, completion_tokens=25, total_tokens=125,
+        )
+        response = self.client.get(f"/api/v1/tenants/{self.tenant.id}/ai-usage")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["total_tokens"], 125)
+        self.assertIsNone(response.json()["cost"])
+
+    def test_message_size_is_bounded_before_model_call(self):
+        from bot_core.services.bot_engine import handle_incoming_message
+        result = handle_incoming_message(
+            tenant_id=self.tenant.id, channel="test",
+            external_user_id="customer-1", user_message="x" * 4001,
+        )
+        self.assertIn("طويلة جداً", result["reply"])

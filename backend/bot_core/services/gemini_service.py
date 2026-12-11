@@ -1,6 +1,5 @@
-import hashlib
-import math
 from typing import List
+
 from google import genai
 from google.genai import types
 
@@ -9,42 +8,29 @@ def normalize_model_name(model_name: str) -> str:
     name = (model_name or "").strip()
     if name.startswith("models/"):
         name = name.split("/", 1)[1]
-    name = name.replace(".-", "-")
     return name or "gemini-2.5-flash"
 
 
-def _local_fallback_embedding(text: str, dim: int = 768) -> List[float]:
-    vec = [0.0] * dim
-    words = [w.strip() for w in (text or "").split() if w.strip()]
-    if not words:
-        return vec
-    for w in words:
-        digest = hashlib.sha256(w.encode("utf-8")).digest()
-        for i in range(0, len(digest) - 1, 2):
-            idx = ((digest[i] << 8) + digest[i + 1]) % dim
-            sign = 1.0 if (digest[i] % 2 == 0) else -1.0
-            vec[idx] += sign
-    norm = math.sqrt(sum(x * x for x in vec))
-    if norm > 0:
-        vec = [x / norm for x in vec]
-    return vec
-
-
 class GeminiClientWrapper:
-    FALLBACK_CHAT_MODELS = [
-        "gemini-2.5-flash",
+    """Small wrapper around Gemini with explicit failures (never fake embeddings)."""
 
-    ]
-    EMBEDDING_MODELS = [
-        "gemini-embedding-001",
-        "text-embedding-004",
-    ]
+    FALLBACK_CHAT_MODELS = ["gemini-2.5-flash"]
+    EMBEDDING_MODELS = ["gemini-embedding-001", "text-embedding-004"]
 
     def __init__(self, api_key: str, model_name: str = "gemini-2.5-flash"):
+        if not api_key:
+            raise ValueError("Gemini API key is required.")
         self.client = genai.Client(api_key=api_key)
         self.model_name = normalize_model_name(model_name)
+        self.last_response = None
+        self.last_embedding_response = None
+        self.last_embedding_model = None
 
     def embed_text(self, text: str) -> List[float]:
+        text = (text or "").strip()
+        if not text:
+            raise ValueError("لا يمكن إنشاء تضمين لنص فارغ.")
+        errors = []
         for emb_model in self.EMBEDDING_MODELS:
             try:
                 result = self.client.models.embed_content(
@@ -53,53 +39,74 @@ class GeminiClientWrapper:
                     config=types.EmbedContentConfig(output_dimensionality=768),
                 )
                 if result.embeddings and result.embeddings[0].values:
-                    return list(result.embeddings[0].values)
+                    values = list(result.embeddings[0].values)
+                    if len(values) != 768:
+                        raise ValueError("Embedding dimension mismatch.")
+                    self.last_embedding_response = result
+                    self.last_embedding_model = emb_model
+                    return values
+                errors.append(f"{emb_model}: empty embedding")
             except Exception as exc:
-                err_str = str(exc)
-                if "404" in err_str or "NOT_FOUND" in err_str:
+                errors.append(f"{emb_model}: {exc}")
+                err_str = str(exc).upper()
+                if "404" not in err_str and "NOT_FOUND" not in err_str:
+                    # Try the next supported model; never return a synthetic vector.
                     continue
-                break
-        return _local_fallback_embedding(text)
+        raise RuntimeError(
+            "تعذر إنشاء التضمين من Gemini. لم يتم استخدام تضمين اصطناعي حتى لا تختلط "
+            "مساحات المتجهات. تحقق من المفتاح وتوفر نموذج Embeddings. "
+            + " | ".join(errors[-2:])
+        )
 
     def generate_chat_response(
         self,
         system_instruction: str,
         user_message: str,
         history: List[dict],
-        tools: list = None
+        tools: list = None,
     ):
         contents = []
-        for msg in history[-10:]:
-            role = "user" if msg["role"] == "user" else "model"
-            contents.append(types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])]))
-        contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_message)]))
+        for msg in history[-12:]:
+            role = msg.get("role")
+            content = str(msg.get("content") or "").strip()
+            if role not in ("user", "assistant") or not content:
+                continue
+            contents.append(
+                types.Content(
+                    role="user" if role == "user" else "model",
+                    parts=[types.Part.from_text(text=content[:6000])],
+                )
+            )
+        contents.append(
+            types.Content(role="user", parts=[types.Part.from_text(text=(user_message or "")[:6000])])
+        )
 
         config = types.GenerateContentConfig(
             system_instruction=system_instruction,
-            temperature=0.3,
+            temperature=0.2,
             tools=tools if tools else None,
         )
 
         candidates = []
-        for m in [self.model_name] + self.FALLBACK_CHAT_MODELS:
-            if m and m not in candidates:
-                candidates.append(m)
+        for model in [self.model_name] + self.FALLBACK_CHAT_MODELS:
+            if model and model not in candidates:
+                candidates.append(model)
 
-        last_err = None
-        for m in candidates:
+        last_error = None
+        for model in candidates:
             try:
-                res = self.client.models.generate_content(
-                    model=m,
+                response = self.client.models.generate_content(
+                    model=model,
                     contents=contents,
                     config=config,
                 )
-                self.model_name = m
-                return res
+                self.model_name = model
+                self.last_response = response
+                return response
             except Exception as exc:
-                last_err = exc
-                err_str = str(exc)
+                last_error = exc
+                err_str = str(exc).upper()
                 if "404" in err_str or "NOT_FOUND" in err_str:
                     continue
                 raise
-
-        raise last_err
+        raise last_error or RuntimeError("تعذر الاتصال بنموذج Gemini.")

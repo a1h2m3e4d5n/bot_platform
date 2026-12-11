@@ -129,7 +129,7 @@ class Tenant(models.Model):
     workflow_config = CrossDbJSONField(default=dict)
 
     gemini_api_key_enc = models.TextField(null=True, blank=True)
-    gemini_model = models.CharField(max_length=100, default="gemini-3.8-flash")
+    gemini_model = models.CharField(max_length=100, default="gemini-2.5-flash")
 
     telegram_bot_token_enc = models.TextField(null=True, blank=True)
     telegram_webhook_secret = models.CharField(max_length=128, null=True, blank=True)
@@ -226,3 +226,27 @@ class PlatformWhatsAppSettings(models.Model):
 
     def __str__(self):
         return "Platform WhatsApp settings"
+
+
+class AIUsage(models.Model):
+    """Measured Gemini token usage; monetary cost is intentionally not guessed."""
+    OP_CHAT = "chat"
+    OP_EMBEDDING = "embedding"
+    OP_CHOICES = [(OP_CHAT, "Chat"), (OP_EMBEDDING, "Embedding")]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    organization = models.ForeignKey(Organization, on_delete=models.CASCADE, related_name="ai_usage")
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="ai_usage")
+    operation = models.CharField(max_length=20, choices=OP_CHOICES)
+    model = models.CharField(max_length=100)
+    prompt_tokens = models.PositiveIntegerField(default=0)
+    completion_tokens = models.PositiveIntegerField(default=0)
+    total_tokens = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["organization", "created_at"], name="bot_core_aiu_org_created"),
+            models.Index(fields=["tenant", "created_at"], name="bot_core_aiu_tenant_created"),
+        ]
