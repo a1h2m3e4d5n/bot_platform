@@ -1,18 +1,19 @@
 import os
 import uuid
 import json
-import threading
 import httpx
 import hashlib
 import hmac
 import secrets
 
 from django.http import JsonResponse, HttpResponse
-from django.db import connection, transaction
+from django.db import connection, transaction, IntegrityError, IntegrityError
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.conf import settings
+from django.utils import timezone
+from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework.decorators import api_view, permission_classes, parser_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -23,10 +24,10 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework.authtoken.models import Token
 
 from bot_core.models import (
-    Tenant, Organization, Membership, KnowledgeSource, Conversation, BotActionRecord, PlatformWhatsAppSettings, AIUsage
+    Tenant, Organization, Membership, KnowledgeSource, Conversation, BotActionRecord, PlatformWhatsAppSettings, AIUsage, WebhookEvent, WebhookEvent
 )
 from bot_core.security import encrypt_secret, decrypt_secret, mask_secret, validate_public_http_url
-from bot_core.services.knowledge_service import process_knowledge_source
+from bot_core.tasks import process_knowledge_source_task
 from bot_core.services.bot_engine import handle_incoming_message
 
 
@@ -114,6 +115,23 @@ def verify_meta_signature(request, app_secret):
     return hmac.compare_digest(signature, expected)
 
 
+def claim_webhook_event(tenant, channel, event_id, payload):
+    """Return (event, created); unique DB constraint makes concurrent retries safe."""
+    if not event_id:
+        return None, True
+    digest = hashlib.sha256(payload or b"").hexdigest()
+    try:
+        event, created = WebhookEvent.objects.get_or_create(
+            tenant=tenant, channel=channel, external_event_id=str(event_id)[:255],
+            defaults={"payload_hash": digest, "status": WebhookEvent.STATUS_RECEIVED},
+        )
+        # Never re-run a provider event once claimed: it may already have created an
+        # order/booking before the outbound reply failed. This prevents duplicate actions.
+        return event, created
+    except IntegrityError:
+        return WebhookEvent.objects.filter(tenant=tenant, channel=channel, external_event_id=str(event_id)[:255]).first(), False
+
+
 def process_whatsapp_payload(request, tenant, app_secret):
     if not tenant or not tenant.is_active or not tenant.whatsapp_enabled or not tenant.whatsapp_access_token_enc:
         return JsonResponse({"status": "ignored"})
@@ -130,6 +148,9 @@ def process_whatsapp_payload(request, tenant, app_secret):
             return JsonResponse({"status": "non_text"})
         from_number = msg["from"]
         text_body = msg["text"]["body"]
+        event, created = claim_webhook_event(tenant, "whatsapp", msg.get("id"), request.body)
+        if not created:
+            return JsonResponse({"status": "duplicate"})
         contacts = value.get("contacts", [])
         profile_name = contacts[0].get("profile", {}).get("name", from_number) if contacts else from_number
         bot_res = handle_incoming_message(
@@ -144,9 +165,21 @@ def process_whatsapp_payload(request, tenant, app_secret):
                 json={"messaging_product": "whatsapp", "to": from_number, "type": "text", "text": {"body": bot_res["reply"]}},
             )
             response.raise_for_status()
+        if event:
+            event.status = WebhookEvent.STATUS_PROCESSED
+            event.processed_at = timezone.now()
+            event.save(update_fields=["status", "processed_at"])
     except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError):
+        if "event" in locals() and event:
+            event.status = WebhookEvent.STATUS_FAILED
+            event.error_message = "Invalid WhatsApp payload"
+            event.save(update_fields=["status", "error_message"])
         return JsonResponse({"status": "invalid_payload"}, status=400)
     except Exception:
+        if "event" in locals() and event:
+            event.status = WebhookEvent.STATUS_FAILED
+            event.error_message = "WhatsApp message processing failed"
+            event.save(update_fields=["status", "error_message"])
         return JsonResponse({"status": "processing_error"}, status=500)
     return JsonResponse({"status": "ok"})
 
@@ -197,6 +230,18 @@ def serialize_tenant(t: Tenant) -> dict:
         "platform_whatsapp_bot_limit": platform_whatsapp_limit(t.organization),
         "created_at": t.created_at.isoformat() if t.created_at else None,
     }
+
+
+def enqueue_knowledge_source(source, raw_text=None):
+    """Queue source ingestion and mark it failed immediately if Redis is unavailable."""
+    try:
+        process_knowledge_source_task.delay(str(source.id), raw_text)
+        return True
+    except Exception:
+        source.status = "failed"
+        source.error_message = "تعذر إرسال المصدر إلى خدمة المعالجة الخلفية. تحقق من تشغيل Redis وCelery ثم أعد المحاولة."
+        source.save(update_fields=["status", "error_message"])
+        return False
 
 
 def serialize_source(s: KnowledgeSource) -> dict:
@@ -692,7 +737,33 @@ def list_tenant_actions(request, tenant_id):
         "id": str(a.id), "action_type": a.action_type, "customer_name": a.customer_name,
         "customer_contact": a.customer_contact, "details": a.details, "status": a.status,
         "created_at": a.created_at.isoformat() if a.created_at else None,
+        "updated_at": a.updated_at.isoformat() if a.updated_at else None,
+        "resolution_note": a.resolution_note,
     } for a in actions])
+
+
+@api_view(["PATCH"])
+@permission_classes([IsAuthenticated])
+def update_tenant_action(request, tenant_id, action_id):
+    """Allow authorized tenant managers to move a sales/booking action through its lifecycle."""
+    tenant = accessible_tenant(request, tenant_id, require_manage=True)
+    if tenant is False:
+        return Response({"detail": "ليست لديك صلاحية إدارة الطلبات والإجراءات"}, status=status.HTTP_403_FORBIDDEN)
+    if not tenant:
+        return Response({"detail": "البوت غير موجود"}, status=status.HTTP_404_NOT_FOUND)
+    action = BotActionRecord.objects.filter(id=action_id, tenant=tenant).first()
+    if not action:
+        return Response({"detail": "الإجراء غير موجود"}, status=status.HTTP_404_NOT_FOUND)
+    allowed = {"pending", "confirmed", "rejected", "completed", "cancelled"}
+    new_status = str(request.data.get("status") or "").strip().lower()
+    if new_status not in allowed:
+        return Response({"detail": "الحالة غير صحيحة", "allowed_statuses": sorted(allowed)}, status=status.HTTP_400_BAD_REQUEST)
+    if action.status in {"completed", "cancelled", "rejected"} and new_status != action.status:
+        return Response({"detail": "لا يمكن تغيير إجراء مغلق؛ أنشئ إجراءً جديداً عند الحاجة"}, status=status.HTTP_409_CONFLICT)
+    action.status = new_status
+    action.resolution_note = str(request.data.get("resolution_note") or "")[:2000]
+    action.save(update_fields=["status", "resolution_note", "updated_at"])
+    return Response({"id": str(action.id), "status": action.status, "resolution_note": action.resolution_note, "updated_at": action.updated_at.isoformat()})
 
 
 @api_view(["GET"])
@@ -738,7 +809,8 @@ def knowledge_upload_pdf(request, tenant_id):
     source = KnowledgeSource.objects.create(
         tenant=tenant, source_type="pdf", title=safe_name, source_uri=file_path, status="processing"
     )
-    threading.Thread(target=process_knowledge_source, args=(source.id, None), daemon=True).start()
+    if not enqueue_knowledge_source(source):
+        return Response(serialize_source(source), status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response(serialize_source(source), status=status.HTTP_201_CREATED)
 
 
@@ -759,7 +831,8 @@ def knowledge_add_url(request, tenant_id):
         tenant=tenant, source_type="url",
         title=request.data.get("title") or url, source_uri=url, status="processing"
     )
-    threading.Thread(target=process_knowledge_source, args=(source.id, None), daemon=True).start()
+    if not enqueue_knowledge_source(source):
+        return Response(serialize_source(source), status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response(serialize_source(source), status=status.HTTP_201_CREATED)
 
 
@@ -778,7 +851,8 @@ def knowledge_add_text(request, tenant_id):
         tenant=tenant, source_type="text",
         title=request.data.get("title") or "نص مرجعي", status="processing"
     )
-    threading.Thread(target=process_knowledge_source, args=(source.id, raw_text), daemon=True).start()
+    if not enqueue_knowledge_source(source, raw_text):
+        return Response(serialize_source(source), status=status.HTTP_503_SERVICE_UNAVAILABLE)
     return Response(serialize_source(source), status=status.HTTP_201_CREATED)
 
 
@@ -816,6 +890,9 @@ def telegram_webhook(request, tenant_id):
     message = payload.get("message")
     if not message or "text" not in message:
         return JsonResponse({"ok": True})
+    event, created = claim_webhook_event(tenant, "telegram", payload.get("update_id"), request.body)
+    if not created:
+        return JsonResponse({"ok": True, "duplicate": True})
     chat = message.get("chat") or {}
     if not chat.get("id"):
         return JsonResponse({"ok": True})
@@ -825,11 +902,23 @@ def telegram_webhook(request, tenant_id):
         user_message=message["text"], user_name=(message.get("from") or {}).get("first_name", "")
     )
     bot_token = decrypt_secret(tenant.telegram_bot_token_enc)
-    with httpx.Client(timeout=15.0) as client:
-        client.post(
-            f"https://api.telegram.org/bot{bot_token}/sendMessage",
-            json={"chat_id": chat_id, "text": bot_res["reply"]}
-        )
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            response = client.post(
+                f"https://api.telegram.org/bot{bot_token}/sendMessage",
+                json={"chat_id": chat_id, "text": bot_res["reply"]}
+            )
+            response.raise_for_status()
+        if event:
+            event.status = WebhookEvent.STATUS_PROCESSED
+            event.processed_at = timezone.now()
+            event.save(update_fields=["status", "processed_at"])
+    except Exception:
+        if event:
+            event.status = WebhookEvent.STATUS_FAILED
+            event.error_message = "Telegram message processing failed"
+            event.save(update_fields=["status", "error_message"])
+        return JsonResponse({"ok": False}, status=500)
     return JsonResponse({"ok": True})
 
 

@@ -9,7 +9,7 @@ import hmac
 import json
 from rest_framework.test import APIClient
 
-from bot_core.models import Organization, Membership, Tenant, PlatformWhatsAppSettings, KnowledgeSource, KnowledgeChunk, AIUsage
+from bot_core.models import Organization, Membership, Tenant, PlatformWhatsAppSettings, KnowledgeSource, KnowledgeChunk, AIUsage, WebhookEvent, BotActionRecord
 from bot_core.security import validate_public_http_url, encrypt_secret
 
 
@@ -376,3 +376,44 @@ class AIEnginePhase3Tests(TestCase):
             external_user_id="customer-1", user_message="x" * 4001,
         )
         self.assertIn("طويلة جداً", result["reply"])
+
+
+class WorkflowAndIdempotencyTests(TestCase):
+    def setUp(self):
+        self.user = get_user_model().objects.create_user(
+            username="workflow-owner", email="workflow-owner@example.test",
+            password="Test-Only-Password-123!",
+        )
+        self.organization = Organization.objects.create(name="Workflow Org")
+        Membership.objects.create(organization=self.organization, user=self.user, role=Membership.ROLE_OWNER)
+        self.tenant = Tenant.objects.create(organization=self.organization, name="Workflow Bot")
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def test_webhook_event_claim_is_idempotent(self):
+        from bot_core.views import claim_webhook_event
+        first, first_created = claim_webhook_event(self.tenant, "telegram", "update-123", b"payload")
+        second, second_created = claim_webhook_event(self.tenant, "telegram", "update-123", b"payload")
+        self.assertTrue(first_created)
+        self.assertFalse(second_created)
+        self.assertEqual(first.id, second.id)
+        self.assertEqual(WebhookEvent.objects.filter(tenant=self.tenant).count(), 1)
+
+    def test_tenant_manager_can_confirm_and_complete_action(self):
+        action = BotActionRecord.objects.create(tenant=self.tenant, action_type="order", details={"items_summary": "Book x1"})
+        response = self.client.patch(
+            f"/api/v1/tenants/{self.tenant.id}/actions/{action.id}",
+            {"status": "confirmed", "resolution_note": "تم التأكيد هاتفياً"}, format="json",
+        )
+        self.assertEqual(response.status_code, 200)
+        action.refresh_from_db()
+        self.assertEqual(action.status, "confirmed")
+        self.assertEqual(action.resolution_note, "تم التأكيد هاتفياً")
+
+    def test_closed_action_cannot_be_reopened(self):
+        action = BotActionRecord.objects.create(tenant=self.tenant, action_type="booking", status="completed")
+        response = self.client.patch(
+            f"/api/v1/tenants/{self.tenant.id}/actions/{action.id}",
+            {"status": "confirmed"}, format="json",
+        )
+        self.assertEqual(response.status_code, 409)

@@ -195,10 +195,33 @@ class BotActionRecord(models.Model):
     customer_contact = models.CharField(max_length=255, null=True, blank=True)
     details = CrossDbJSONField(default=dict)
     status = models.CharField(max_length=50, default="pending")
+    resolution_note = models.TextField(blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["-created_at"]
+
+
+class WebhookEvent(models.Model):
+    """Provider event receipt used to make webhook handling idempotent."""
+    STATUS_RECEIVED = "received"
+    STATUS_PROCESSED = "processed"
+    STATUS_FAILED = "failed"
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    tenant = models.ForeignKey(Tenant, on_delete=models.CASCADE, related_name="webhook_events")
+    channel = models.CharField(max_length=30)
+    external_event_id = models.CharField(max_length=255)
+    payload_hash = models.CharField(max_length=64, blank=True, default="")
+    status = models.CharField(max_length=20, default=STATUS_RECEIVED)
+    error_message = models.CharField(max_length=500, blank=True, default="")
+    received_at = models.DateTimeField(auto_now_add=True)
+    processed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["tenant", "channel", "external_event_id"], name="uniq_webhook_tenant_channel_event")]
+        indexes = [models.Index(fields=["tenant", "channel", "received_at"], name="webhook_tenant_channel_idx")]
+
 
 
 class PlatformWhatsAppSettings(models.Model):

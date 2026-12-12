@@ -1,4 +1,17 @@
 services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    networks: [internal]
+
   db:
     image: pgvector/pgvector:pg16
     restart: unless-stopped
@@ -33,12 +46,62 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      redis:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8000/health/', headers={'X-Forwarded-Proto': 'https'}), timeout=4)"]
       interval: 20s
       timeout: 5s
       retries: 5
       start_period: 60s
+    networks: [internal]
+
+  celery_worker:
+    image: ${BACKEND_IMAGE:?Set BACKEND_IMAGE in .env}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_ENGINE: postgresql
+      DB_HOST: db
+      DB_PORT: 5432
+      DJANGO_DEBUG: "False"
+      UPLOAD_DIR: /app/uploads
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - uploads:/app/uploads
+    entrypoint: ["celery"]
+    command: ["-A", "config", "worker", "--loglevel=INFO", "--concurrency=2"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [internal]
+
+  celery_worker:
+    image: ${BACKEND_IMAGE:?Set BACKEND_IMAGE in .env}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DB_ENGINE: postgresql
+      DB_HOST: db
+      DB_PORT: 5432
+      DJANGO_DEBUG: "False"
+      UPLOAD_DIR: /app/uploads
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - uploads:/app/uploads
+    entrypoint: ["celery"]
+    command: ["-A", "config", "worker", "--loglevel=INFO", "--concurrency=2"]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     networks: [internal]
 
   frontend:
@@ -73,6 +136,7 @@ services:
     networks: [internal]
 
 volumes:
+  redisdata:
   pgdata:
   uploads:
   staticfiles:

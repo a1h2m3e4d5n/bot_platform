@@ -17,6 +17,7 @@ urlpatterns = [
     path("tenants/<uuid:tenant_id>/conversations", views.list_tenant_conversations),
     path("tenants/<uuid:tenant_id>/ai-usage", views.tenant_ai_usage),
     path("tenants/<uuid:tenant_id>/actions", views.list_tenant_actions),
+    path("tenants/<uuid:tenant_id>/actions/<uuid:action_id>", views.update_tenant_action),
     path("tenants/<uuid:tenant_id>/knowledge/", views.knowledge_list),
     path("tenants/<uuid:tenant_id>/knowledge/upload-pdf", views.knowledge_upload_pdf),
     path("tenants/<uuid:tenant_id>/knowledge/add-url", views.knowledge_add_url),

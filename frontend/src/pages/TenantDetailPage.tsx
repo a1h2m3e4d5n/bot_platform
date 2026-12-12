@@ -116,6 +116,17 @@ export default function TenantDetailPage() {
     }
   }, [activeTab]);
 
+  const updateActionStatus = async (actionId: string, nextStatus: string) => {
+    if (!tenantId) return;
+    try {
+      await api.patch(`/tenants/${tenantId}/actions/${actionId}`, { status: nextStatus });
+      await loadLogs();
+      showSuccess('تم تحديث حالة الإجراء بنجاح');
+    } catch (e: any) {
+      showError(e.response?.data?.detail || 'تعذر تحديث حالة الإجراء');
+    }
+  };
+
   const showSuccess = (msg: string) => {
     setErrMsg('');
     setNotice(msg);
@@ -285,8 +296,8 @@ export default function TenantDetailPage() {
   if (!tenant) return <div className="p-8 text-center text-red-600" dir="rtl">{errMsg || 'العميل غير موجود'}</div>;
 
   return (
-    <div className="min-h-screen bg-slate-50" dir="rtl">
-      <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between">
+    <div className="min-h-screen bg-slate-50 app-shell tenant-shell" dir="rtl">
+      <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between app-header">
         <div className="flex items-center gap-3">
           <button
             onClick={() => navigate('/')}
@@ -302,11 +313,11 @@ export default function TenantDetailPage() {
         </div>
       </header>
 
-      <div className="max-w-6xl mx-auto p-6 space-y-6">
+      <div className="max-w-6xl mx-auto p-6 space-y-6 app-container">
         {notice && <div className="p-3 bg-emerald-50 border border-emerald-200 text-emerald-800 rounded-xl text-sm">{notice}</div>}
         {errMsg && <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-xl text-sm">{errMsg}</div>}
 
-        <div className="flex flex-wrap gap-2 bg-white p-2 rounded-xl border border-slate-200">
+        <div className="flex flex-wrap gap-2 bg-white p-2 rounded-xl border border-slate-200 tenant-tabs">
           <button onClick={() => setActiveTab('settings')} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium ${activeTab === 'settings' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
             <Workflow className="w-4 h-4" /> التعليمات والمهام
           </button>
@@ -601,6 +612,15 @@ export default function TenantDetailPage() {
                       <div className="font-bold text-slate-800">النوع: {a.action_type} • الحالة: {a.status}</div>
                       <div>العميل: {a.customer_name || '—'} | التواصل: {a.customer_contact || '—'}</div>
                       <pre className="text-[11px] text-slate-600 overflow-x-auto">{JSON.stringify(a.details, null, 2)}</pre>
+                      { !['completed', 'cancelled', 'rejected'].includes(a.status) && (
+                        <div className="flex flex-wrap gap-2 pt-2">
+                          <button onClick={() => updateActionStatus(a.id, 'confirmed')} className="rounded-lg bg-blue-600 px-3 py-1.5 text-white">تأكيد</button>
+                          <button onClick={() => updateActionStatus(a.id, 'completed')} className="rounded-lg bg-emerald-600 px-3 py-1.5 text-white">إكمال</button>
+                          <button onClick={() => updateActionStatus(a.id, 'rejected')} className="rounded-lg bg-rose-600 px-3 py-1.5 text-white">رفض</button>
+                          <button onClick={() => updateActionStatus(a.id, 'cancelled')} className="rounded-lg border border-slate-300 px-3 py-1.5 text-slate-700">إلغاء</button>
+                        </div>
+                      )}
+                      {a.resolution_note && <p className="text-slate-500">ملاحظة: {a.resolution_note}</p>}
                     </div>
                   ))}
                 </div>

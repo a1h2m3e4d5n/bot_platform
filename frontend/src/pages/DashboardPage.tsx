@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Bot, Plus, LogOut, Settings, CheckCircle2, XCircle, Trash2, Save } from 'lucide-react';
+import { Bot, Plus, LogOut, Settings, CheckCircle2, XCircle, Trash2, Save, Activity, Sparkles, MessageCircle } from 'lucide-react';
 import api from '../services/api';
 
 interface OrganizationAccount {
@@ -64,6 +64,7 @@ function OrganizationLimitRow({ organization, saving, onSave, onWhatsApp }: { or
 
 export default function DashboardPage() {
   const [tenants, setTenants] = useState<Tenant[]>([]);
+  const [activityDays, setActivityDays] = useState<{ label: string; conversations: number; actions: number; total: number }[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [showCreate, setShowCreate] = useState(false);
@@ -95,6 +96,43 @@ export default function DashboardPage() {
       const [tenantsRes, userRes] = await Promise.all([api.get('/tenants/'), api.get('/auth/me')]);
       const loadedTenants = Array.isArray(tenantsRes.data) ? tenantsRes.data : [];
       setTenants(loadedTenants);
+
+      // Build the activity chart from the conversations and actions already
+      // available through the tenant-scoped API endpoints.
+      const activityResults = await Promise.all(loadedTenants.map(async (tenant) => {
+        try {
+          const [conversationsRes, actionsRes] = await Promise.all([
+            api.get(`/tenants/${tenant.id}/conversations`),
+            api.get(`/tenants/${tenant.id}/actions`),
+          ]);
+          return {
+            conversations: Array.isArray(conversationsRes.data) ? conversationsRes.data : [],
+            actions: Array.isArray(actionsRes.data) ? actionsRes.data : [],
+          };
+        } catch {
+          return { conversations: [], actions: [] };
+        }
+      }));
+      const dayKeys = Array.from({ length: 7 }, (_, index) => {
+        const date = new Date();
+        date.setHours(0, 0, 0, 0);
+        date.setDate(date.getDate() - (6 - index));
+        return date;
+      });
+      const toDayKey = (value: string | null | undefined) => {
+        if (!value) return '';
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime())) return '';
+        date.setHours(0, 0, 0, 0);
+        return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
+      };
+      setActivityDays(dayKeys.map((date) => {
+        const key = toDayKey(date.toISOString());
+        const conversations = activityResults.reduce((sum, result) => sum + result.conversations.filter((item: any) => toDayKey(item.updated_at) === key).length, 0);
+        const actions = activityResults.reduce((sum, result) => sum + result.actions.filter((item: any) => toDayKey(item.created_at) === key).length, 0);
+        return { label: date.toLocaleDateString('ar', { weekday: 'short' }), conversations, actions, total: conversations + actions };
+      }));
+
       const platformAdmin = Boolean(userRes.data?.is_platform_admin);
       setIsPlatformAdmin(platformAdmin);
       const ownOrganization = userRes.data?.organizations?.[0];
@@ -224,8 +262,8 @@ export default function DashboardPage() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50" dir="rtl">
-      <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between">
+    <div className="min-h-screen bg-slate-50 app-shell" dir="rtl">
+      <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between app-header">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-blue-600 text-white flex items-center justify-center">
             <Bot className="w-6 h-6" />
@@ -256,7 +294,7 @@ export default function DashboardPage() {
         </div>
       </header>
 
-      <main className="max-w-6xl mx-auto p-6 space-y-6">
+      <main className="max-w-6xl mx-auto p-6 space-y-6 app-container">
         {error && (
           <div className="p-4 bg-red-50 border border-red-200 text-red-700 rounded-xl text-sm">
             {error}
@@ -268,6 +306,57 @@ export default function DashboardPage() {
             عدد البوتات: {ownedBotCount} من {botLimit} المسموح بها لحسابك.
             {ownedBotCount >= botLimit && <span className="block mt-1 font-semibold">وصلت إلى الحد المسموح به لإنشاء البوتات.</span>}
           </div>
+        )}
+
+        {!loading && (
+          <section className="dashboard-overview" aria-label="ملخص المنصة">
+            <div className="overview-heading">
+              <div><span className="eyebrow">نظرة عامة</span><h2>ملخص مساحة العمل</h2><p>مؤشرات سريعة عن البوتات والقنوات والإعدادات.</p></div>
+              <span className="overview-live"><span /> البيانات الحالية</span>
+            </div>
+            <div className="overview-grid">
+              <div className="overview-card">
+                <span className="overview-icon icon-indigo"><Bot /></span>
+                <div className="overview-card-content"><span className="overview-label">إجمالي البوتات</span><strong>{tenants.length}</strong><small>مساحات العملاء المسجلة</small></div>
+              </div>
+              <div className="overview-card">
+                <span className="overview-icon icon-green"><Activity /></span>
+                <div className="overview-card-content"><span className="overview-label">البوتات النشطة</span><strong>{tenants.filter((t) => t.is_active).length}</strong><small>مفعّلة حالياً</small></div>
+              </div>
+              <div className="overview-card">
+                <span className="overview-icon icon-violet"><Sparkles /></span>
+                <div className="overview-card-content"><span className="overview-label">إعداد Gemini</span><strong>{tenants.filter((t) => t.gemini_configured).length}</strong><small>مفتاح الذكاء الاصطناعي مضبوط</small></div>
+              </div>
+              <div className="overview-card">
+                <span className="overview-icon icon-cyan"><MessageCircle /></span>
+                <div className="overview-card-content"><span className="overview-label">القنوات المفعلة</span><strong>{tenants.reduce((n, t) => n + Number(t.telegram_enabled) + Number(t.whatsapp_enabled), 0)}</strong><small>تلجرام وواتساب</small></div>
+              </div>
+            </div>
+            <div className="overview-activity">
+              <div className="overview-activity-heading">
+                <div><h3>نشاط المنصة</h3><p>المحادثات والإجراءات المسجلة خلال آخر 7 أيام</p></div>
+                <span className="overview-period">آخر 7 أيام</span>
+              </div>
+              <div className="activity-chart" role="img" aria-label="مخطط نشاط المحادثات والإجراءات خلال آخر سبعة أيام">
+                {activityDays.map((day) => {
+                  const max = Math.max(1, ...activityDays.map((item) => item.total));
+                  const conversationHeight = day.total ? (day.conversations / max) * 100 : 0;
+                  const actionHeight = day.total ? (day.actions / max) * 100 : 0;
+                  return (
+                    <div className="activity-day" key={day.label} title={`${day.label}: ${day.conversations} محادثة، ${day.actions} إجراء`}>
+                      <strong>{day.total}</strong>
+                      <div className="activity-bar-track">
+                        <span className="activity-bar-conversations" style={{ height: `${conversationHeight}%` }} />
+                        <span className="activity-bar-actions" style={{ height: `${actionHeight}%` }} />
+                      </div>
+                      <small>{day.label}</small>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="activity-legend"><span><i className="legend-conversations" /> المحادثات</span><span><i className="legend-actions" /> الطلبات والحجوزات</span></div>
+            </div>
+          </section>
         )}
 
         {isPlatformAdmin && (
@@ -395,7 +484,7 @@ export default function DashboardPage() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
             {tenants.map((t) => (
-              <div key={t.id} className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between space-y-4">
+              <div key={t.id} className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between space-y-4 tenant-card">
                 <div className="space-y-2">
                   <div className="flex items-start justify-between gap-2">
                     <h3 className="text-base font-bold text-slate-800">{t.name}</h3>
