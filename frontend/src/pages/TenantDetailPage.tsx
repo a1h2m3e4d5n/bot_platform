@@ -1,13 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { ArrowRight, Key, FileText, Workflow, MessageSquare, Send, ShieldCheck, ClipboardList } from 'lucide-react';
+import { ArrowRight, Key, FileText, Workflow, MessageSquare, Send, ShieldCheck, ClipboardList, Search, Users, Clock3, RefreshCw, MessageCircle, UserRound } from 'lucide-react';
 import api from '../services/api';
 
 export default function TenantDetailPage() {
   const { tenantId } = useParams<{ tenantId: string }>();
   const navigate = useNavigate();
 
-  const [activeTab, setActiveTab] = useState<'settings' | 'secrets' | 'knowledge' | 'chat' | 'logs' | 'usage'>('settings');
+  const [activeTab, setActiveTab] = useState<'settings' | 'secrets' | 'knowledge' | 'chat' | 'conversations' | 'logs' | 'usage'>('settings');
   const [tenant, setTenant] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState('');
@@ -50,6 +50,10 @@ export default function TenantDetailPage() {
 
   // Conversations & Actions
   const [conversations, setConversations] = useState<any[]>([]);
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
+  const [conversationSearch, setConversationSearch] = useState('');
+  const [conversationChannel, setConversationChannel] = useState('all');
+  const [refreshingConversations, setRefreshingConversations] = useState(false);
   const [actions, setActions] = useState<any[]>([]);
   const [aiUsage, setAiUsage] = useState<any>(null);
 
@@ -97,7 +101,9 @@ export default function TenantDetailPage() {
         api.get(`/tenants/${tenantId}/conversations`),
         api.get(`/tenants/${tenantId}/actions`),
       ]);
-      setConversations(Array.isArray(cRes.data) ? cRes.data : []);
+      const nextConversations = Array.isArray(cRes.data) ? cRes.data : [];
+      setConversations(nextConversations);
+      setSelectedConversationId((current) => nextConversations.some((item: any) => item.id === current) ? current : (nextConversations[0]?.id || null));
       setActions(Array.isArray(aRes.data) ? aRes.data : []);
     } catch (_) {}
   };
@@ -107,7 +113,7 @@ export default function TenantDetailPage() {
   }, [tenantId]);
 
   useEffect(() => {
-    if (activeTab === 'logs') loadLogs();
+    if (activeTab === 'logs' || activeTab === 'conversations') loadLogs();
     if (activeTab === 'usage' && tenantId) {
       api.get(`/tenants/${tenantId}/ai-usage`).then((r) => setAiUsage(r.data)).catch(() => setAiUsage(null));
     }
@@ -295,6 +301,29 @@ export default function TenantDetailPage() {
   if (loading) return <div className="p-8 text-center text-slate-500" dir="rtl">جاري تحميل بيانات العميل...</div>;
   if (!tenant) return <div className="p-8 text-center text-red-600" dir="rtl">{errMsg || 'العميل غير موجود'}</div>;
 
+  const query = conversationSearch.trim().toLocaleLowerCase();
+  const filteredConversations = conversations.filter((conversation) => {
+    const matchesChannel = conversationChannel === 'all' || conversation.channel === conversationChannel;
+    const searchable = [conversation.user_name, conversation.external_user_id, conversation.channel].filter(Boolean).join(' ').toLocaleLowerCase();
+    return matchesChannel && (!query || searchable.includes(query));
+  });
+
+  const selectedConversation = conversations.find((item) => item.id === selectedConversationId) || null;
+  const channelCounts = conversations.reduce((counts: Record<string, number>, item) => {
+    const channel = String(item.channel || 'other').toLowerCase();
+    counts[channel] = (counts[channel] || 0) + 1;
+    return counts;
+  }, {});
+  const formatConversationDate = (value?: string) => {
+    if (!value) return '—';
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('ar', { dateStyle: 'medium', timeStyle: 'short' });
+  };
+  const refreshConversationData = async () => {
+    setRefreshingConversations(true);
+    try { await loadLogs(); } finally { setRefreshingConversations(false); }
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 app-shell tenant-shell" dir="rtl">
       <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between app-header">
@@ -330,8 +359,11 @@ export default function TenantDetailPage() {
           <button onClick={() => setActiveTab('chat')} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium ${activeTab === 'chat' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
             <MessageSquare className="w-4 h-4" /> اختبار البوت
           </button>
+          <button onClick={() => setActiveTab('conversations')} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium ${activeTab === 'conversations' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
+            <Users className="w-4 h-4" /> المحادثات والعملاء
+          </button>
           <button onClick={() => setActiveTab('logs')} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium ${activeTab === 'logs' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
-            <ClipboardList className="w-4 h-4" /> المحادثات والطلبات/الحجوزات
+            <ClipboardList className="w-4 h-4" /> الطلبات والحجوزات
           </button>
           <button onClick={() => setActiveTab('usage')} className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium ${activeTab === 'usage' ? 'bg-blue-600 text-white' : 'text-slate-600 hover:bg-slate-100'}`}>
             <ClipboardList className="w-4 h-4" /> استهلاك الذكاء الاصطناعي
@@ -599,8 +631,65 @@ export default function TenantDetailPage() {
           </div>
         )}
 
+        {activeTab === 'conversations' && (
+          <section className="conversation-workspace space-y-5">
+            <div className="conversation-page-heading">
+              <div><span className="conversation-eyebrow">إدارة التواصل</span><h2>المحادثات والعملاء</h2><p>تابع تواصل العملاء مع هذا البوت، وافتح أي محادثة لمراجعة الرسائل السابقة.</p></div>
+              <button type="button" onClick={refreshConversationData} disabled={refreshingConversations} className="conversation-refresh"><RefreshCw className={`w-4 h-4 ${refreshingConversations ? 'animate-spin' : ''}`} /> تحديث البيانات</button>
+            </div>
+            <div className="conversation-stats-grid">
+              <div className="conversation-stat-card"><span className="conversation-stat-icon stat-blue"><Users /></span><div><small>إجمالي المحادثات</small><strong>{conversations.length}</strong></div></div>
+              <div className="conversation-stat-card"><span className="conversation-stat-icon stat-green"><MessageCircle /></span><div><small>إجمالي الرسائل المحفوظة</small><strong>{conversations.reduce((sum, item) => sum + (Array.isArray(item.messages) ? item.messages.length : 0), 0)}</strong></div></div>
+              <div className="conversation-stat-card"><span className="conversation-stat-icon stat-violet"><MessageSquare /></span><div><small>قنوات التواصل</small><strong>{Object.keys(channelCounts).length}</strong></div></div>
+            </div>
+            <div className="conversation-layout">
+              <div className="conversation-list-panel">
+                <div className="conversation-list-heading">
+                  <div><h3>قائمة المحادثات</h3><span>{filteredConversations.length} نتيجة</span></div>
+                  <div className="conversation-search-wrap"><Search className="w-4 h-4" /><input value={conversationSearch} onChange={(e) => setConversationSearch(e.target.value)} placeholder="ابحث بالاسم أو رقم التواصل..." aria-label="البحث في المحادثات" /></div>
+                  <select value={conversationChannel} onChange={(e) => setConversationChannel(e.target.value)} className="conversation-channel-select" aria-label="تصفية حسب القناة">
+                    <option value="all">جميع القنوات</option>
+                    {Object.keys(channelCounts).sort().map((channel) => <option key={channel} value={channel}>{channel === 'telegram' ? 'تيليجرام' : channel === 'whatsapp' ? 'واتساب' : channel}</option>)}
+                  </select>
+                </div>
+                <div className="conversation-list-scroll">
+                  {filteredConversations.length === 0 ? <div className="conversation-empty"><MessageSquare className="w-8 h-8" /><strong>{conversations.length ? 'لا توجد نتائج مطابقة' : 'لا توجد محادثات بعد'}</strong><p>{conversations.length ? 'جرّب تغيير كلمات البحث أو القناة.' : 'ستظهر المحادثات هنا عندما يبدأ العملاء بالتواصل مع البوت.'}</p></div> : filteredConversations.map((conversation) => {
+                    const messages = Array.isArray(conversation.messages) ? conversation.messages : [];
+                    const lastMessage = messages[messages.length - 1];
+                    const isSelected = selectedConversationId === conversation.id;
+                    return <button type="button" key={conversation.id} onClick={() => setSelectedConversationId(conversation.id)} className={`conversation-list-item ${isSelected ? 'selected' : ''}`}>
+                      <span className="conversation-avatar"><UserRound className="w-5 h-5" /></span>
+                      <span className="conversation-list-copy">
+                        <span className="conversation-list-top"><strong>{conversation.user_name || 'عميل بدون اسم'}</strong><time>{formatConversationDate(conversation.updated_at)}</time></span>
+                        <span className="conversation-list-sub"><span>{conversation.channel === 'telegram' ? 'تيليجرام' : conversation.channel === 'whatsapp' ? 'واتساب' : conversation.channel}</span><span>{messages.length} رسالة</span></span>
+                        <span className="conversation-preview">{lastMessage?.content || conversation.external_user_id || 'لا توجد رسالة نصية'}</span>
+                      </span>
+                    </button>;
+                  })}
+                </div>
+              </div>
+              <div className="conversation-detail-panel">
+                {selectedConversation ? <>
+                  <div className="conversation-detail-header">
+                    <div className="conversation-detail-person"><span className="conversation-avatar large"><UserRound className="w-6 h-6" /></span><div><h3>{selectedConversation.user_name || 'عميل بدون اسم'}</h3><p>{selectedConversation.channel === 'telegram' ? 'تيليجرام' : selectedConversation.channel === 'whatsapp' ? 'واتساب' : selectedConversation.channel} · {selectedConversation.external_user_id}</p></div></div>
+                    <span className="conversation-status-label"><span /> محفوظة</span>
+                  </div>
+                  <div className="conversation-message-area">
+                    {(Array.isArray(selectedConversation.messages) ? selectedConversation.messages : []).length === 0 ? <div className="conversation-empty"><MessageSquare className="w-8 h-8" /><p>لا توجد رسائل محفوظة لهذه المحادثة.</p></div> : (Array.isArray(selectedConversation.messages) ? selectedConversation.messages : []).map((message: any, index: number) => {
+                      const isUser = message?.role === 'user';
+                      return <div key={`${selectedConversation.id}-${index}`} className={`conversation-message-row ${isUser ? 'from-customer' : 'from-bot'}`}><div className="conversation-message-bubble"><span>{isUser ? 'العميل' : 'البوت'}</span><p>{String(message?.content || '')}</p>{message?.timestamp && <time><Clock3 className="w-3 h-3" />{formatConversationDate(message.timestamp)}</time>}</div></div>;
+                    })}
+                  </div>
+                  <div className="conversation-detail-footer">يعرض النظام الرسائل المحفوظة في سجل المحادثة فقط. لا يمكن الرد على العميل من هذه الشاشة حالياً.</div>
+                </> : <div className="conversation-empty detail-empty"><MessageSquare className="w-10 h-10" /><strong>اختر محادثة لعرض تفاصيلها</strong><p>ستظهر الرسائل ومعلومات قناة التواصل هنا.</p></div>}
+              </div>
+            </div>
+            <p className="conversation-data-note">ملاحظة: يتم تعريف جهة الاتصال حالياً بواسطة معرّفها داخل قناة التواصل؛ لذلك قد يظهر الشخص نفسه كسجلين منفصلين إذا تواصل عبر تيليجرام وواتساب. هذه الشاشة تعرض سجل المحادثة المحفوظ، ولا تنشئ ملف عميل موحداً أو تسمح بإرسال ردود مباشرة.</p>
+          </section>
+        )}
+
         {activeTab === 'logs' && (
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 gap-6">
             <div className="bg-white p-5 rounded-2xl border border-slate-200 space-y-3">
               <h3 className="font-bold text-slate-800">الطلبات والحجوزات والتصعيدات ({actions.length})</h3>
               {actions.length === 0 ? (
@@ -627,21 +716,7 @@ export default function TenantDetailPage() {
               )}
             </div>
 
-            <div className="bg-white p-5 rounded-2xl border border-slate-200 space-y-3">
-              <h3 className="font-bold text-slate-800">سجل المحادثات ({conversations.length})</h3>
-              {conversations.length === 0 ? (
-                <p className="text-sm text-slate-500">لا توجد محادثات مسجلة بعد.</p>
-              ) : (
-                <div className="space-y-2">
-                  {conversations.map((c) => (
-                    <div key={c.id} className="p-3 rounded-xl border bg-slate-50 text-xs space-y-1">
-                      <div className="font-bold text-slate-800">القناة: {c.channel} • المستخدم: {c.user_name || c.external_user_id}</div>
-                      <div className="text-slate-500">عدد الرسائل: {Array.isArray(c.messages) ? c.messages.length : 0}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+
           </div>
         )}
       </div>
