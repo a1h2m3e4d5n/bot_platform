@@ -80,30 +80,6 @@ services:
         condition: service_healthy
     networks: [internal]
 
-  celery_worker:
-    image: ${BACKEND_IMAGE:?Set BACKEND_IMAGE in .env}
-    restart: unless-stopped
-    env_file:
-      - .env
-    environment:
-      DB_ENGINE: postgresql
-      DB_HOST: db
-      DB_PORT: 5432
-      DJANGO_DEBUG: "False"
-      UPLOAD_DIR: /app/uploads
-      CELERY_BROKER_URL: redis://redis:6379/0
-      CELERY_RESULT_BACKEND: redis://redis:6379/1
-    volumes:
-      - uploads:/app/uploads
-    entrypoint: ["celery"]
-    command: ["-A", "config", "worker", "--loglevel=INFO", "--concurrency=2"]
-    depends_on:
-      db:
-        condition: service_healthy
-      redis:
-        condition: service_healthy
-    networks: [internal]
-
   frontend:
     image: ${FRONTEND_IMAGE:?Set FRONTEND_IMAGE in .env}
     restart: unless-stopped

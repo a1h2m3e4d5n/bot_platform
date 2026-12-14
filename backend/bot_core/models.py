@@ -206,6 +206,7 @@ class BotActionRecord(models.Model):
 class WebhookEvent(models.Model):
     """Provider event receipt used to make webhook handling idempotent."""
     STATUS_RECEIVED = "received"
+    STATUS_PROCESSING = "processing"
     STATUS_PROCESSED = "processed"
     STATUS_FAILED = "failed"
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -213,6 +214,8 @@ class WebhookEvent(models.Model):
     channel = models.CharField(max_length=30)
     external_event_id = models.CharField(max_length=255)
     payload_hash = models.CharField(max_length=64, blank=True, default="")
+    message_data = CrossDbJSONField(default=dict, blank=True)
+    processing_task_id = models.CharField(max_length=255, blank=True, default="")
     status = models.CharField(max_length=20, default=STATUS_RECEIVED)
     error_message = models.CharField(max_length=500, blank=True, default="")
     received_at = models.DateTimeField(auto_now_add=True)

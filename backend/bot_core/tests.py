@@ -392,12 +392,44 @@ class WorkflowAndIdempotencyTests(TestCase):
 
     def test_webhook_event_claim_is_idempotent(self):
         from bot_core.views import claim_webhook_event
-        first, first_created = claim_webhook_event(self.tenant, "telegram", "update-123", b"payload")
-        second, second_created = claim_webhook_event(self.tenant, "telegram", "update-123", b"payload")
+        message_data = {"external_user_id": "123", "chat_id": "123", "user_message": "مرحبا", "user_name": "Test"}
+        first, first_created = claim_webhook_event(
+            self.tenant, "telegram", "update-123", b"payload", message_data
+        )
+        second, second_created = claim_webhook_event(
+            self.tenant, "telegram", "update-123", b"payload", message_data
+        )
         self.assertTrue(first_created)
         self.assertFalse(second_created)
         self.assertEqual(first.id, second.id)
+        self.assertEqual(first.message_data["user_message"], "مرحبا")
         self.assertEqual(WebhookEvent.objects.filter(tenant=self.tenant).count(), 1)
+
+    def test_webhook_event_can_be_requeued_if_broker_was_unavailable(self):
+        from bot_core.views import claim_webhook_event
+        event = WebhookEvent.objects.create(
+            tenant=self.tenant, channel="telegram", external_event_id="retry-1",
+            status=WebhookEvent.STATUS_FAILED,
+            error_message="Redis unavailable",
+        )
+        event, created = claim_webhook_event(
+            self.tenant, "telegram", "retry-1", b"retry", {"user_message": "مرحبا", "external_user_id": "1"}
+        )
+        self.assertTrue(created)
+        self.assertEqual(event.status, WebhookEvent.STATUS_RECEIVED)
+        self.assertEqual(event.message_data["user_message"], "مرحبا")
+
+    def test_failed_processing_event_is_not_automatically_replayed(self):
+        from bot_core.views import claim_webhook_event
+        event = WebhookEvent.objects.create(
+            tenant=self.tenant, channel="telegram", external_event_id="processed-fail-1",
+            status=WebhookEvent.STATUS_FAILED, processing_task_id="celery-task-1",
+        )
+        same_event, created = claim_webhook_event(
+            self.tenant, "telegram", "processed-fail-1", b"retry", {"user_message": "مرحبا"}
+        )
+        self.assertFalse(created)
+        self.assertEqual(same_event.id, event.id)
 
     def test_tenant_manager_can_confirm_and_complete_action(self):
         action = BotActionRecord.objects.create(tenant=self.tenant, action_type="order", details={"items_summary": "Book x1"})

@@ -7,12 +7,11 @@ import hmac
 import secrets
 
 from django.http import JsonResponse, HttpResponse
-from django.db import connection, transaction, IntegrityError, IntegrityError
+from django.db import connection, transaction, IntegrityError
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.conf import settings
-from django.utils import timezone
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from rest_framework.decorators import api_view, permission_classes, parser_classes, throttle_classes
@@ -24,7 +23,7 @@ from rest_framework.throttling import AnonRateThrottle
 from rest_framework.authtoken.models import Token
 
 from bot_core.models import (
-    Tenant, Organization, Membership, KnowledgeSource, Conversation, BotActionRecord, PlatformWhatsAppSettings, AIUsage, WebhookEvent, WebhookEvent
+    Tenant, Organization, Membership, KnowledgeSource, Conversation, BotActionRecord, PlatformWhatsAppSettings, AIUsage, WebhookEvent
 )
 from bot_core.security import encrypt_secret, decrypt_secret, mask_secret, validate_public_http_url
 from bot_core.tasks import process_knowledge_source_task
@@ -115,21 +114,55 @@ def verify_meta_signature(request, app_secret):
     return hmac.compare_digest(signature, expected)
 
 
-def claim_webhook_event(tenant, channel, event_id, payload):
-    """Return (event, created); unique DB constraint makes concurrent retries safe."""
-    if not event_id:
-        return None, True
+def claim_webhook_event(tenant, channel, event_id, payload, message_data=None):
+    """Persist an inbound event before queuing it; DB uniqueness deduplicates provider retries."""
     digest = hashlib.sha256(payload or b"").hexdigest()
+    if not event_id and message_data:
+        digest = hashlib.sha256(
+            (payload or b"") + json.dumps(message_data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+    event_id = str(event_id or digest)[:255]
     try:
         event, created = WebhookEvent.objects.get_or_create(
-            tenant=tenant, channel=channel, external_event_id=str(event_id)[:255],
-            defaults={"payload_hash": digest, "status": WebhookEvent.STATUS_RECEIVED},
+            tenant=tenant, channel=channel, external_event_id=event_id,
+            defaults={"payload_hash": digest, "status": WebhookEvent.STATUS_RECEIVED,
+                      "message_data": message_data or {}},
         )
-        # Never re-run a provider event once claimed: it may already have created an
-        # order/booking before the outbound reply failed. This prevents duplicate actions.
-        return event, created
     except IntegrityError:
-        return WebhookEvent.objects.filter(tenant=tenant, channel=channel, external_event_id=str(event_id)[:255]).first(), False
+        event = WebhookEvent.objects.filter(
+            tenant=tenant, channel=channel, external_event_id=event_id
+        ).first()
+        created = False
+    if created or not event:
+        return event, created
+    # A failed event with no worker task ID means enqueueing itself failed;
+    # it is safe to reset it when the provider retries the webhook.
+    if event.status == WebhookEvent.STATUS_FAILED and not event.processing_task_id:
+        updated = WebhookEvent.objects.filter(
+            id=event.id, status=WebhookEvent.STATUS_FAILED, processing_task_id=""
+        ).update(
+            status=WebhookEvent.STATUS_RECEIVED,
+            error_message="",
+            message_data=message_data or {},
+            payload_hash=digest,
+        )
+        if updated:
+            event.refresh_from_db()
+            return event, True
+    return event, False
+
+
+def enqueue_webhook_event(event):
+    """Queue a persisted event; keep a visible failure if Redis/Celery is unavailable."""
+    try:
+        from bot_core.tasks import process_incoming_webhook_event
+        process_incoming_webhook_event.delay(str(event.id))
+        return True
+    except Exception:
+        event.status = WebhookEvent.STATUS_FAILED
+        event.error_message = "تعذر إرسال الرسالة إلى خدمة المعالجة الخلفية. تحقق من Redis وCelery."
+        event.save(update_fields=["status", "error_message"])
+        return False
 
 
 def process_whatsapp_payload(request, tenant, app_secret):
@@ -139,49 +172,34 @@ def process_whatsapp_payload(request, tenant, app_secret):
         return JsonResponse({"status": "invalid_signature"}, status=403)
     try:
         body = json.loads(request.body.decode("utf-8") or "{}")
-        value = body["entry"][0]["changes"][0]["value"]
-        messages = value.get("messages")
-        if not messages:
+        queued = duplicates = 0
+        for entry in body.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value") or {}
+                messages = value.get("messages") or []
+                contacts = value.get("contacts") or []
+                for msg in messages:
+                    if msg.get("type") != "text" or not msg.get("id") or not msg.get("from"):
+                        continue
+                    sender = str(msg["from"])
+                    profile = contacts[0].get("profile", {}).get("name", sender) if contacts else sender
+                    data = {"external_user_id": sender,
+                            "user_message": str(msg.get("text", {}).get("body", "")),
+                            "user_name": str(profile or sender)[:255]}
+                    if not data["user_message"].strip():
+                        continue
+                    event, created = claim_webhook_event(tenant, "whatsapp", msg["id"], request.body, data)
+                    if not created:
+                        duplicates += 1
+                        continue
+                    if not enqueue_webhook_event(event):
+                        return JsonResponse({"status": "queue_unavailable"}, status=503)
+                    queued += 1
+        if queued == 0 and duplicates == 0:
             return JsonResponse({"status": "no_message"})
-        msg = messages[0]
-        if msg.get("type") != "text":
-            return JsonResponse({"status": "non_text"})
-        from_number = msg["from"]
-        text_body = msg["text"]["body"]
-        event, created = claim_webhook_event(tenant, "whatsapp", msg.get("id"), request.body)
-        if not created:
-            return JsonResponse({"status": "duplicate"})
-        contacts = value.get("contacts", [])
-        profile_name = contacts[0].get("profile", {}).get("name", from_number) if contacts else from_number
-        bot_res = handle_incoming_message(
-            tenant_id=tenant.id, channel="whatsapp", external_user_id=from_number,
-            user_message=text_body, user_name=profile_name
-        )
-        wa_token = decrypt_secret(tenant.whatsapp_access_token_enc)
-        with httpx.Client(timeout=15.0) as client:
-            response = client.post(
-                f"https://graph.facebook.com/v20.0/{tenant.whatsapp_phone_number_id}/messages",
-                headers={"Authorization": f"Bearer {wa_token}", "Content-Type": "application/json"},
-                json={"messaging_product": "whatsapp", "to": from_number, "type": "text", "text": {"body": bot_res["reply"]}},
-            )
-            response.raise_for_status()
-        if event:
-            event.status = WebhookEvent.STATUS_PROCESSED
-            event.processed_at = timezone.now()
-            event.save(update_fields=["status", "processed_at"])
-    except (KeyError, IndexError, TypeError, ValueError, json.JSONDecodeError):
-        if "event" in locals() and event:
-            event.status = WebhookEvent.STATUS_FAILED
-            event.error_message = "Invalid WhatsApp payload"
-            event.save(update_fields=["status", "error_message"])
+        return JsonResponse({"status": "queued", "queued": queued, "duplicates": duplicates})
+    except (KeyError, IndexError, TypeError, ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return JsonResponse({"status": "invalid_payload"}, status=400)
-    except Exception:
-        if "event" in locals() and event:
-            event.status = WebhookEvent.STATUS_FAILED
-            event.error_message = "WhatsApp message processing failed"
-            event.save(update_fields=["status", "error_message"])
-        return JsonResponse({"status": "processing_error"}, status=500)
-    return JsonResponse({"status": "ok"})
 
 
 def serialize_tenant(t: Tenant) -> dict:
@@ -890,36 +908,19 @@ def telegram_webhook(request, tenant_id):
     message = payload.get("message")
     if not message or "text" not in message:
         return JsonResponse({"ok": True})
-    event, created = claim_webhook_event(tenant, "telegram", payload.get("update_id"), request.body)
-    if not created:
-        return JsonResponse({"ok": True, "duplicate": True})
     chat = message.get("chat") or {}
     if not chat.get("id"):
         return JsonResponse({"ok": True})
     chat_id = str(chat["id"])
-    bot_res = handle_incoming_message(
-        tenant_id=tenant.id, channel="telegram", external_user_id=chat_id,
-        user_message=message["text"], user_name=(message.get("from") or {}).get("first_name", "")
-    )
-    bot_token = decrypt_secret(tenant.telegram_bot_token_enc)
-    try:
-        with httpx.Client(timeout=15.0) as client:
-            response = client.post(
-                f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                json={"chat_id": chat_id, "text": bot_res["reply"]}
-            )
-            response.raise_for_status()
-        if event:
-            event.status = WebhookEvent.STATUS_PROCESSED
-            event.processed_at = timezone.now()
-            event.save(update_fields=["status", "processed_at"])
-    except Exception:
-        if event:
-            event.status = WebhookEvent.STATUS_FAILED
-            event.error_message = "Telegram message processing failed"
-            event.save(update_fields=["status", "error_message"])
-        return JsonResponse({"ok": False}, status=500)
-    return JsonResponse({"ok": True})
+    data = {"external_user_id": chat_id, "chat_id": chat_id,
+            "user_message": str(message.get("text", "")),
+            "user_name": str((message.get("from") or {}).get("first_name", ""))[:255]}
+    event, created = claim_webhook_event(tenant, "telegram", payload.get("update_id"), request.body, data)
+    if not created:
+        return JsonResponse({"ok": True, "duplicate": True})
+    if not enqueue_webhook_event(event):
+        return JsonResponse({"ok": False, "status": "queue_unavailable"}, status=503)
+    return JsonResponse({"ok": True, "status": "queued"})
 
 
 @csrf_exempt
